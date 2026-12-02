@@ -23,7 +23,25 @@ if (-not $Once -and $cfg.clientId -notmatch '^\d{15,22}$') {
     exit 1
 }
 
-function Log($msg) { Write-Host ("[{0:HH:mm:ss}] {1}" -f (Get-Date), $msg) }
+# Log to the console and to %LOCALAPPDATA%\AppleMusicRPC\AppleMusicRPC.log (kept under ~1 MB), so a
+# hidden copy started at login still leaves a trail if something goes wrong.
+$script:logFile = Join-Path $env:LOCALAPPDATA 'AppleMusicRPC\AppleMusicRPC.log'
+if (-not $Once) {
+    $null = New-Item -ItemType Directory -Force -Path (Split-Path $script:logFile)
+    if ((Test-Path $script:logFile) -and (Get-Item $script:logFile).Length -gt 1MB) { Move-Item $script:logFile "$($script:logFile).old" -Force }
+}
+function Log($msg) {
+    $line = "[{0:yyyy-MM-dd HH:mm:ss}] {1}" -f (Get-Date), $msg
+    Write-Host $line
+    if (-not $Once) { try { Add-Content -Path $script:logFile -Value $line -Encoding UTF8 } catch { } }
+}
+trap { Log "Fatal: $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"; break }
+
+# Only one copy at a time (login shortcut + a manual start would otherwise fight over Discord).
+if (-not $Once) {
+    $script:mutex = New-Object System.Threading.Mutex($false, 'Local\AppleMusicDiscordRPC')
+    if (-not $script:mutex.WaitOne(0)) { Log 'Another copy is already running; exiting.'; exit 0 }
+}
 
 # ---------------- Windows media session (WinRT) ----------------
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
@@ -32,14 +50,18 @@ $script:asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Ob
     $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } | Select-Object -First 1
 function Await($op, [Type]$type) {
     $t = $script:asTask.MakeGenericMethod($type).Invoke($null, @($op))
-    $null = $t.Wait(5000); $t.Result
+    if (-not $t.Wait(5000)) { throw "Timed out waiting for Windows media controls" }
+    $t.Result
 }
 $null = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType = WindowsRuntime]
 $MgrT   = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]
 $PropsT = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties]
-$script:mgr = Await ($MgrT::RequestAsync()) $MgrT
+$script:mgr = $null   # obtained lazily (and re-obtained after errors) in Get-NowPlaying
 
 function Get-NowPlaying {
+    # At login the media service may not be ready yet, and after sleep/resume the manager can go stale;
+    # both just throw here and get retried on the next poll instead of killing the script.
+    if (-not $script:mgr) { $script:mgr = Await ($MgrT::RequestAsync()) $MgrT }
     $s = $script:mgr.GetSessions() | Where-Object { $_.SourceAppUserModelId -match 'AppleMusic|iTunes' } | Select-Object -First 1
     if (-not $s) { return $null }
     $p = Await ($s.TryGetMediaPropertiesAsync()) $PropsT
@@ -160,7 +182,8 @@ while ($true) {
             if (-not (Connect-Discord)) { Start-Sleep 10; continue }
         }
 
-        $np = Get-NowPlaying
+        try { $np = Get-NowPlaying }
+        catch { Log "Media controls error: $($_.Exception.Message)"; $script:mgr = $null; Start-Sleep 5; continue }
         $show = $np -and ($np.Status -eq 'Playing' -or ($cfg.showWhenPaused -and $np.Status -eq 'Paused'))
         $key = if ($show) { "$($np.Title)|$($np.Artist)|$($np.Album)|$($np.Status)" } else { 'none' }
         $start = if ($show -and $np.Status -eq 'Playing') { [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$np.Position } else { 0 }

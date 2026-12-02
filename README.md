@@ -169,6 +169,7 @@ All settings live in `config.json`. Only `clientId` is required.
 | No album art | The iTunes Search API couldn't find a match (common for uploaded or very obscure tracks). The status still shows without art. |
 | You don't see the button | Discord doesn't show Rich Presence buttons on your own profile. Other people see it. |
 | Status lags a few seconds behind | Expected. Discord rate-limits presence updates, so changes are batched. |
+| Stopped working after a restart or sleep | Check the log at `%LOCALAPPDATA%\AppleMusicRPC\AppleMusicRPC.log`. It records each start, Discord connection, track change and error. If there are no new lines, the script never started at login: check that `AppleMusicRPC.lnk` is still in your Startup folder (`shell:startup`) and that antivirus didn't quarantine it. |
 | Script window closes immediately | Run it from an open PowerShell window to see the error. If scripts are blocked, the `-ExecutionPolicy Bypass` flag covers it. |
 
 ## Privacy
